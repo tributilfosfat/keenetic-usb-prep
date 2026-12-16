@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "image": "keenusb-mbr512.img.gz",
+  "image_bytes": 1073741824,
+  "logical_sector_bytes": 512,
+  "partition_start_lba": 2048,
+  "label": "KEENUSB",
+  "filesystem_uuid": "c05b9a9b-990a-4f26-8de5-ca8e09d46004",
+  "image_sha256": "6bdd363dccc6325f3689fa39683a42bf5c4552e761f51834dcd2c4e1415a924d",
+  "gzip_sha256": "6c6ed25fdf38c2d882fe2ec59e19e6f4f0d64171f5c0e92a1d69726a6e014abd"
+}
