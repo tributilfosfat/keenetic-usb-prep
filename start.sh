@@ -24,8 +24,8 @@ start_keenetic_usb() (
     fi
 
     case "$(/usr/bin/uname -m)" in
-        arm64) arch=arm64; sha=c9fae73277f2bb4e8357f06e779dcbccb8d84d643dbe47f7e24bd795c25de78d ;;
-        x86_64) arch=amd64; sha=1145e686639ee78b2d3a6a3fde6da835b5864e928b88898379655591c253e6ad ;;
+        arm64) arch=arm64; sha=40d228a19c563d569cef0948b1062baadf6ca1fed63691c6f3f82881805686ec ;;
+        x86_64) arch=amd64; sha=0328e04c5382eb1f5b2e462e3250211ffad343f5c16b033a4a986310f7a1a9d3 ;;
         *) printf 'Unsupported Mac processor.\n' >&2; exit 1 ;;
     esac
 
@@ -39,11 +39,13 @@ start_keenetic_usb() (
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
-    base=https://raw.githubusercontent.com/tributilfosfat/keenetic-usb-prep/e1a38abd61f25410e5c9054f6592d3d6882d76a9/packages/v0.1.0-alpha.1
+    version=v0.1.0-alpha.2
+    base=https://raw.githubusercontent.com/tributilfosfat/keenetic-usb-prep/12dbe7fbef5ca1cb673c1e2b725da5ab37efa55f/packages/$version
     package=keenetic-usb-prep-macos-$arch.zip
     /usr/bin/curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 120 \
         "$base/$package" -o "$work/$package"
     (cd "$work" && printf '%s  %s\n' "$sha" "$package" | /usr/bin/shasum -a 256 -c -)
+    printf 'Keenetic USB Prep %s\n' "$version"
     if [[ ${1:-} == --check ]]; then
         /usr/bin/unzip -tq "$work/$package"
         exit 0
