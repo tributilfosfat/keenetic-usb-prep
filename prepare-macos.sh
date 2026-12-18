@@ -21,7 +21,7 @@ usage() {
 
 Внешняя физическая USB-флешка будет переразмечена целиком и получит один
 раздел MBR 0x83 с EXT4 и меткой KEENUSB. Все данные на ней будут потеряны.
-Без аргумента скрипт попросит выбрать диск. Запись требует точного
+Без аргумента скрипт попросит выбрать диск по номеру в списке. Запись требует точного
 интерактивного подтверждения и пароля sudo. Запускайте без sudo.
 Для подготовки нужны Homebrew и его формула e2fsprogs.
 HELP
@@ -90,7 +90,7 @@ usb_registry_identity() {
 }
 
 target_snapshot() {
-    local info=$1 key registry serial='' registry_id=''
+    local disk=$1 info=$2 key registry serial='' registry_id=''
     read_disk_info "$disk" "$info" || return 1
     is_usb_whole_disk "$disk" "$info" || return 1
     current_size=$(plist_value "$info" TotalSize) || return 1
@@ -139,24 +139,26 @@ assert_not_startup_disk() {
 
 assert_same_target() {
     assert_not_startup_disk
-    target_snapshot "$work_dir/current.plist" || die 'Выбранный носитель исчез или больше не проходит проверку.'
+    target_snapshot "$disk" "$work_dir/current.plist" || die 'Выбранный носитель исчез или больше не проходит проверку.'
     [[ $current_signature == "$fingerprint" ]] || die 'Идентификаторы носителя изменились. Запустите проверку заново.'
 }
 
 list_usb_disks() {
-    local candidate index=0 size name count=0
+    local candidate index=0
+    listed_count=0
+    listed_disks=()
+    listed_signatures=()
     "$DISKUTIL" list -plist external physical > "$work_dir/list.plist" || die 'Не удалось получить список дисков. Запустите скрипт в Терминале macOS.'
     while candidate=$(plist_value "$work_dir/list.plist" "WholeDisks:$index"); do
         index=$((index + 1))
         is_whole_disk_name "$candidate" || continue
-        read_disk_info "$candidate" "$work_dir/candidate.plist" || continue
-        is_usb_whole_disk "$candidate" "$work_dir/candidate.plist" || continue
-        size=$(plist_value "$work_dir/candidate.plist" TotalSize || true)
-        name=$(plist_value "$work_dir/candidate.plist" MediaName || true)
-        printf '  /dev/%s — %s байт, %q\n' "$candidate" "$size" "$name"
-        count=$((count + 1))
+        target_snapshot "$candidate" "$work_dir/candidate.plist" || continue
+        listed_count=$((listed_count + 1))
+        listed_disks[$listed_count]=$candidate
+        listed_signatures[$listed_count]=$current_signature
+        printf '  %s  /dev/%s — %s байт, %q\n' "$listed_count" "$candidate" "$current_size" "$current_name"
     done
-    ((count > 0)) || die 'Не найдено доступных для записи внешних физических USB-дисков.'
+    ((listed_count > 0)) || die 'Не найдено доступных для записи внешних физических USB-дисков.'
 }
 
 find_tool() {
@@ -306,16 +308,30 @@ if [[ $mode == list ]]; then
 fi
 
 selected=${1:-}
+listed_signature=''
 if [[ -z $selected ]]; then
-    list_usb_disks
     [[ -t 0 ]] || die 'Укажите идентификатор диска аргументом.'
-    printf 'Выберите диск целиком, например /dev/disk4. '
-    read -r selected || die 'Диск не выбран.'
+    list_usb_disks
+    while :; do
+        printf 'Номер USB-диска (0 — назад): '
+        read -r choice || die 'Диск не выбран.'
+        [[ $choice != 0 ]] || exit 0
+        for ((entry = 1; entry <= listed_count; entry++)); do
+            candidate=${listed_disks[$entry]}
+            if [[ $choice == "$entry" || $choice == "$candidate" || $choice == "/dev/$candidate" ]]; then
+                selected=$candidate
+                listed_signature=${listed_signatures[$entry]}
+                break 2
+            fi
+        done
+        printf 'Введите номер от 1 до %s.\n' "$listed_count" >&2
+    done
 fi
 disk=${selected#/dev/}
 is_whole_disk_name "$disk" || die 'Укажите целый диск вида /dev/diskN, без номера раздела.'
 assert_not_startup_disk
-target_snapshot "$work_dir/initial.plist" || die 'Нужен доступный для записи внешний физический диск USB с определяемым путём или серийным номером.'
+target_snapshot "$disk" "$work_dir/initial.plist" || die 'Нужен доступный для записи внешний физический диск USB с определяемым путём или серийным номером.'
+[[ -z $listed_signature || $current_signature == "$listed_signature" ]] || die 'USB-диск изменился после показа списка. Запустите выбор заново.'
 fingerprint=$current_signature
 disk_size=$current_size
 sector_size=$current_sector_size
