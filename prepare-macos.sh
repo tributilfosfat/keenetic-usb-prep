@@ -17,13 +17,15 @@ usage() {
 Использование
   ./prepare-macos.sh --list
   ./prepare-macos.sh --preview [/dev/diskN]
+  ./prepare-macos.sh --dependencies
   ./prepare-macos.sh [/dev/diskN]
 
 Внешняя физическая USB-флешка будет переразмечена целиком и получит один
 раздел MBR 0x83 с EXT4 и меткой KEENUSB. Все данные на ней будут потеряны.
 Без аргумента скрипт попросит выбрать диск по номеру в списке. Запись требует точного
 интерактивного подтверждения и пароля sudo. Запускайте без sudo.
-Для подготовки нужны Homebrew и его формула e2fsprogs.
+Мастер проверит Homebrew и e2fsprogs и предложит установить недостающее.
+Режим --dependencies проверяет инструменты без выбора и записи USB.
 HELP
 }
 
@@ -172,18 +174,94 @@ find_tool() {
     return 1
 }
 
-get_format_tools() {
-    local brew='' prefix=''
-    if brew=$(type -P brew); then
-        prefix=$("$brew" --prefix e2fsprogs 2>/dev/null || true)
-    fi
-    if [[ $prefix != /* ]] || ! mkfs=$(find_tool "$prefix" mke2fs) ||
-       ! fsck=$(find_tool "$prefix" e2fsck) || ! dumpfs=$(find_tool "$prefix" dumpe2fs); then
-        printf '%s\n' 'Установите Homebrew с https://brew.sh/, если он ещё не установлен.' \
-            'Затем установите только нужную формулу и её зависимости' \
-            '  HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install e2fsprogs' >&2
-        die 'Не найдены утилиты mke2fs, e2fsck и dumpe2fs из формулы Homebrew e2fsprogs.'
-    fi
+locate_homebrew() {
+    local candidate native
+    case "$(/usr/bin/uname -m)" in
+        arm64) native=/opt/homebrew/bin/brew ;;
+        *) native=/usr/local/bin/brew ;;
+    esac
+    for candidate in "$native" "$(type -P brew || true)" /opt/homebrew/bin/brew /usr/local/bin/brew; do
+        if [[ $candidate == /* && -x $candidate ]]; then
+            brew=$candidate
+            return 0
+        fi
+    done
+    return 1
+}
+
+run_brew() {
+    /usr/bin/env LC_ALL=en_US.UTF-8 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 \
+        HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 HOMEBREW_NO_INSTALL_UPGRADE=1 "$brew" "$@"
+}
+
+ask_install() {
+    local answer
+    [[ -t 0 ]] || return 1
+    printf '\n%s\n' "$1"
+    while :; do
+        printf '1 — продолжить, 0 — назад: '
+        read -r answer || return 1
+        case "$answer" in
+            1) return 0 ;;
+            0|'') return 1 ;;
+            *) printf 'Введите 1 или 0.\n' ;;
+        esac
+    done
+}
+
+install_homebrew() {
+    local installer="$work_dir/homebrew-install.sh"
+    local url=https://raw.githubusercontent.com/Homebrew/install/6e00322e1cb8d4a9f048a35857771ab8a3f4eb00/install.sh
+    local checksum=1a3e980f037257256f665a6dd3a67091d6f760e62459ea73c1bbd2e454c6530b
+    /usr/bin/curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 120 \
+        "$url" -o "$installer" || return 1
+    (cd "$work_dir" && printf '%s  %s\n' "$checksum" homebrew-install.sh | /usr/bin/shasum -a 256 -c -) || return 1
+    /usr/bin/env -u NONINTERACTIVE -u CI LC_ALL=en_US.UTF-8 /bin/bash "$installer"
+}
+
+find_format_tools() {
+    local prefix
+    prefix=$(run_brew --prefix e2fsprogs 2>/dev/null) || return 1
+    [[ $prefix == /* ]] && mkfs=$(find_tool "$prefix" mke2fs) &&
+        fsck=$(find_tool "$prefix" e2fsck) && dumpfs=$(find_tool "$prefix" dumpe2fs)
+}
+
+ensure_format_dependencies() {
+    local action installed
+    printf '\nШаг 1 из 3. Проверка Homebrew.\n'
+    until locate_homebrew; do
+        printf 'Homebrew пока отсутствует. Это менеджер пакетов, через который устанавливаются инструменты EXT4.\n'
+        printf 'Официальный установщик может запросить пароль администратора и установить инструменты Apple.\n'
+        ask_install 'Установить Homebrew?' || return 1
+        if ! install_homebrew; then
+            printf 'Установка Homebrew не завершилась. Можно повторить или вернуться в меню.\n' >&2
+        fi
+    done
+    printf 'Homebrew найден.\n\nШаг 2 из 3. Проверка e2fsprogs.\n'
+    while :; do
+        if find_format_tools; then
+            printf 'Инструменты EXT4 найдены.\n\nШаг 3 из 3. Проверка EXT4 на временном файле.\n'
+            if probe_formatter; then
+                printf 'Проверка пройдена. Инструменты для подготовки USB готовы.\n'
+                return 0
+            fi
+            printf 'Проверка EXT4 не прошла. Можно попробовать переустановить e2fsprogs.\n' >&2
+        else
+            printf 'Для EXT4 нужны утилиты из пакета e2fsprogs.\n'
+        fi
+        installed=$(run_brew list --versions e2fsprogs 2>/dev/null || true)
+        if [[ -n $installed ]]; then
+            action=reinstall
+            ask_install 'Переустановить e2fsprogs через Homebrew?' || return 1
+        else
+            action=install
+            ask_install 'Установить e2fsprogs через Homebrew?' || return 1
+        fi
+        printf 'Homebrew выполнит установку. Это может занять несколько минут.\n'
+        if ! run_brew "$action" --formula e2fsprogs; then
+            printf 'Homebrew завершил установку с ошибкой. Можно повторить или вернуться в меню.\n' >&2
+        fi
+    done
 }
 
 verify_ext4_header() {
@@ -205,7 +283,7 @@ verify_ext4_header() {
 
 probe_formatter() {
     # A fixed profile avoids adopting feature flags from a newer Homebrew release.
-    cat > "$work_dir/mke2fs.conf" <<'PROFILE'
+    cat > "$work_dir/mke2fs.conf" <<'PROFILE' || return 1
 [defaults]
     base_features = sparse_super,large_file,filetype,resize_inode,dir_index,ext_attr
     blocksize = 4096
@@ -217,11 +295,12 @@ probe_formatter() {
     }
 PROFILE
     format_options=(-F -t ext4 -T default -b "$FS_BLOCK_SIZE" -L "$LABEL" -U random -m 0 -E nodiscard)
-    /usr/sbin/mkfile -n 16m "$work_dir/check.img" || die 'Не удалось создать временный файл проверки.'
+    /bin/rm -f -- "$work_dir/check.img" || return 1
+    /usr/sbin/mkfile -n 16m "$work_dir/check.img" || return 1
     /usr/bin/env MKE2FS_CONFIG="$work_dir/mke2fs.conf" "$mkfs" -q "${format_options[@]}" "$work_dir/check.img" 4096 &&
         "$fsck" -f -n "$work_dir/check.img" > /dev/null &&
         "$dumpfs" -h "$work_dir/check.img" > "$work_dir/check.ext4" &&
-        verify_ext4_header 4096 "$work_dir/check.ext4" || die 'Проверка формата на временном файле не прошла.'
+        verify_ext4_header 4096 "$work_dir/check.ext4"
 }
 
 read_target_partition() {
@@ -279,9 +358,12 @@ case ${1:-} in
     -h|--help) usage; exit 0 ;;
     --list) mode=list; shift ;;
     --preview) mode=preview; shift ;;
+    --dependencies) mode=dependencies; shift ;;
 esac
 (($# <= 1)) || die 'Ожидался один аргумент вида /dev/diskN. См. --help.'
-[[ $mode != list || $# == 0 ]] || die 'Режим --list не принимает идентификатор диска.'
+case "$mode" in
+    list|dependencies) (($# == 0)) || die "Режим --$mode не принимает идентификатор диска." ;;
+esac
 [[ $(/usr/bin/uname -s) == Darwin ]] || die 'Этот скрипт предназначен для macOS.'
 ((EUID != 0)) || die 'Запустите скрипт обычным пользователем. Он сам вызовет sudo перед записью.'
 
@@ -302,10 +384,14 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-if [[ $mode == list ]]; then
-    list_usb_disks
-    exit 0
-fi
+case "$mode" in
+    list) list_usb_disks; exit 0 ;;
+    dependencies)
+        if ensure_format_dependencies; then exit 0; fi
+        printf 'Проверка зависимостей завершена. Подготовка USB пока недоступна.\n'
+        exit 1
+        ;;
+esac
 
 selected=${1:-}
 listed_signature=''
@@ -351,9 +437,12 @@ printf 'Все существующие разделы и файлы на /dev/%
 [[ $mode == prepare ]] || exit 0
 [[ -t 0 && -t 1 ]] || die 'Запись доступна только из интерактивного терминала.'
 
-get_format_tools
-probe_formatter
+if ! ensure_format_dependencies; then
+    printf 'Подготовка отменена до записи на USB.\n'
+    exit 0
+fi
 assert_same_target
+printf '\nПродолжаем с выбранным USB /dev/%s.\n' "$disk"
 checksum=$(printf '%s' "$fingerprint" | /usr/bin/shasum -a 256)
 confirm="ERASE /dev/$disk $disk_size ${checksum:0:12}"
 printf 'Оставьте флешку подключённой до завершения. Для стирания введите строку целиком\n%s\n> ' "$confirm"
