@@ -54,20 +54,20 @@ fi
 if [[ ! -t 0 ]]; then printf 'Запусти скачанный файл в терминале.\n' >&2; exit 1; fi
 
 while :; do
-    printf '\n1  Подготовить флешку\n2  Проверить формат ключа или подписки\n3  Проверить подключение через VLESS\n4  Сохранить ключ или подписку по SSH\n5  Показать маршруты\n6  Добавить маршрут\n7  Удалить маршрут\n8  Подготовить маршруты к установке по SSH\n9  Проверить и установить зависимости USB\n0  Выйти\n'
+    printf '\n1  Проверить и установить зависимости USB\n2  Подготовить флешку\n3  Проверить формат ключа или подписки\n4  Проверить подключение через VLESS\n5  Сохранить ключ или подписку по SSH\n6  Показать маршруты\n7  Добавить маршрут\n8  Удалить маршрут\n9  Подготовить маршруты к установке по SSH\n0  Выйти\n'
     read -r -p 'Выбор: ' choice || exit 0
     case "$choice" in
-        1) "$root/prepare-macos.sh" ;;
-        2) check_profile --syntax-only ;;
-        3) check_profile ;;
-        4) send_draft profile ;;
-        5) route show ;;
-        6) read -r -p 'ID, direct|proxy и условие (например example direct domain:example.org): ' input || continue
+        1) "$root/prepare-macos.sh" --dependencies ;;
+        2) "$root/prepare-macos.sh" ;;
+        3) check_profile --syntax-only ;;
+        4) check_profile ;;
+        5) send_draft profile ;;
+        6) route show ;;
+        7) read -r -p 'ID, direct|proxy и условие (например example direct domain:example.org): ' input || continue
            read -r rule_id target match extra <<<"$input"
            [[ -z $extra ]] && route add "$rule_id" "$target" "$match" ;;
-        7) read -r -p 'ID изменяемого правила: ' rule_id && route remove "$rule_id" ;;
-        8) send_draft routes ;;
-        9) "$root/prepare-macos.sh" --dependencies ;;
+        8) read -r -p 'ID изменяемого правила: ' rule_id && route remove "$rule_id" ;;
+        9) send_draft routes ;;
         0) exit 0 ;;
         *) printf 'Выбери пункт из меню.\n' ;;
     esac

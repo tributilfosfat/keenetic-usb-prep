@@ -22,8 +22,8 @@ usage() {
 
 Внешняя физическая USB-флешка будет переразмечена целиком и получит один
 раздел MBR 0x83 с EXT4 и меткой KEENUSB. Все данные на ней будут потеряны.
-Без аргумента скрипт попросит выбрать диск по номеру в списке. Запись требует точного
-интерактивного подтверждения и пароля sudo. Запускайте без sudo.
+Без аргумента скрипт покажет имена томов и попросит выбрать флешку по номеру.
+Для начала записи введите erase, для отмены — 0. Запускайте без sudo.
 Мастер проверит Homebrew и e2fsprogs и предложит установить недостающее.
 Режим --dependencies проверяет инструменты без выбора и записи USB.
 HELP
@@ -145,11 +145,67 @@ assert_same_target() {
     [[ $current_signature == "$fingerprint" ]] || die 'Идентификаторы носителя изменились. Запустите проверку заново.'
 }
 
+apfs_volume_names() {
+    local container=$1 index=0 volume
+    is_whole_disk_name "$container" || return 0
+    "$DISKUTIL" apfs list -plist "$container" > "$work_dir/apfs-names.plist" 2>/dev/null || return 0
+    [[ $(plist_value "$work_dir/apfs-names.plist" Containers:0:ContainerReference) == "$container" ]] || return 0
+    while volume=$(plist_value "$work_dir/apfs-names.plist" "Containers:0:Volumes:$index:Name"); do
+        printf '%s\n' "$volume"
+        index=$((index + 1))
+    done
+}
+
+usb_volume_names() {
+    local usb=$1 layout=$2 index=0 entry root='' part volume container
+    while entry=$(plist_value "$layout" "AllDisksAndPartitions:$index:DeviceIdentifier"); do
+        if [[ $entry == "$usb" ]]; then
+            root="AllDisksAndPartitions:$index"
+            break
+        fi
+        index=$((index + 1))
+    done
+    [[ -n $root ]] || return 0
+    plist_value "$layout" "$root:VolumeName" || true
+    index=0
+    while part=$(plist_value "$layout" "$root:Partitions:$index:DeviceIdentifier"); do
+        entry="$root:Partitions:$index"
+        index=$((index + 1))
+        [[ $part =~ ^${usb}s[0-9]+$ ]] || continue
+        volume=$(plist_value "$layout" "$entry:VolumeName" || true)
+        if [[ -z $volume ]] && read_disk_info "$part" "$work_dir/volume-info.plist"; then
+            volume=$(plist_value "$work_dir/volume-info.plist" VolumeName || true)
+        fi
+        printf '%s\n' "$volume"
+        container=$(plist_value "$layout" "$entry:APFSContainerReference" || true)
+        if [[ -n $container ]]; then apfs_volume_names "$container"; fi
+    done
+}
+
+usb_title() {
+    local usb=$1 layout=$2 model=$3 size=$4 names amount
+    names=$(usb_volume_names "$usb" "$layout" | /usr/bin/awk '
+        { gsub(/[[:cntrl:]]/, ""); gsub(/^[ ]+|[ ]+$/, "") }
+        NF && !seen[$0]++ { printf "%s«%s»", sep, $0; sep=", " }
+    ')
+    model=$(printf '%s' "$model" | /usr/bin/tr -d '[:cntrl:]')
+    amount=$(/usr/bin/awk -v bytes="$size" 'BEGIN {
+        if (bytes >= 1000000000) printf "%.1f ГБ", bytes / 1000000000
+        else printf "%.0f МБ", bytes / 1000000
+    }')
+    if [[ -n $names && -n $model ]]; then
+        printf '%s — %s (%s)' "$names" "$amount" "$model"
+    else
+        printf '%s — %s' "${names:-${model:-USB-накопитель}}" "$amount"
+    fi
+}
+
 list_usb_disks() {
     local candidate index=0
     listed_count=0
     listed_disks=()
     listed_signatures=()
+    listed_titles=()
     "$DISKUTIL" list -plist external physical > "$work_dir/list.plist" || die 'Не удалось получить список дисков. Запустите скрипт в Терминале macOS.'
     while candidate=$(plist_value "$work_dir/list.plist" "WholeDisks:$index"); do
         index=$((index + 1))
@@ -158,7 +214,8 @@ list_usb_disks() {
         listed_count=$((listed_count + 1))
         listed_disks[$listed_count]=$candidate
         listed_signatures[$listed_count]=$current_signature
-        printf '  %s  /dev/%s — %s байт, %q\n' "$listed_count" "$candidate" "$current_size" "$current_name"
+        listed_titles[$listed_count]=$(usb_title "$candidate" "$work_dir/list.plist" "$current_name" "$current_size")
+        printf '  %s  %s\n' "$listed_count" "${listed_titles[$listed_count]}"
     done
     ((listed_count > 0)) || die 'Не найдено доступных для записи внешних физических USB-дисков.'
 }
@@ -395,6 +452,7 @@ esac
 
 selected=${1:-}
 listed_signature=''
+selected_title=''
 if [[ -z $selected ]]; then
     [[ -t 0 ]] || die 'Укажите идентификатор диска аргументом.'
     list_usb_disks
@@ -407,11 +465,19 @@ if [[ -z $selected ]]; then
             if [[ $choice == "$entry" || $choice == "$candidate" || $choice == "/dev/$candidate" ]]; then
                 selected=$candidate
                 listed_signature=${listed_signatures[$entry]}
+                selected_title=${listed_titles[$entry]}
                 break 2
             fi
         done
         printf 'Введите номер от 1 до %s.\n' "$listed_count" >&2
     done
+    if [[ $mode == prepare ]]; then
+        matches=0
+        for title in "${listed_titles[@]}"; do
+            if [[ $title == "$selected_title" ]]; then matches=$((matches + 1)); fi
+        done
+        ((matches == 1)) || die 'Несколько флешек выглядят одинаково. Оставьте подключённой только ту, которую хотите стереть, и повторите выбор.'
+    fi
 fi
 disk=${selected#/dev/}
 is_whole_disk_name "$disk" || die 'Укажите целый диск вида /dev/diskN, без номера раздела.'
@@ -425,16 +491,16 @@ sector_size=$current_sector_size
 ((disk_size % sector_size == 0 && disk_size >= 16 * 1024 * 1024 && disk_size / sector_size <= 4294967296)) ||
     die 'Размер USB-диска выходит за границы этого профиля MBR и EXT4.'
 
-printf 'Устройство /dev/%s, %q, USB, %s байт, сектор %s байт.\n' "$disk" "$current_name" "$disk_size" "$sector_size"
-if [[ -n $current_serial ]]; then
-    printf 'Серийный номер %q.\n' "$current_serial"
-else
-    printf 'Серийный номер недоступен. Путь подключения %q.\n' "$current_path"
+if [[ -z $selected_title ]]; then
+    "$DISKUTIL" list -plist "$disk" > "$work_dir/selected-layout.plist" || die 'Не удалось прочитать текущую разметку флешки.'
+    selected_title=$(usb_title "$disk" "$work_dir/selected-layout.plist" "$current_name" "$disk_size")
 fi
-"$DISKUTIL" list "$disk" || die 'Не удалось вывести текущую разметку.'
-printf 'Будет создан один раздел MBR 0x83 на весь доступный объём, EXT4, метка %s.\n' "$LABEL"
-printf 'Все существующие разделы и файлы на /dev/%s будут потеряны.\n' "$disk"
-[[ $mode == prepare ]] || exit 0
+printf '\nВыбрана флешка %s.\n' "$selected_title"
+printf 'Мастер полностью очистит её и создаст том «%s» в формате EXT4.\n' "$LABEL"
+if [[ $mode == preview ]]; then
+    "$DISKUTIL" list "$disk" || die 'Не удалось вывести текущую разметку.'
+    exit 0
+fi
 [[ -t 0 && -t 1 ]] || die 'Запись доступна только из интерактивного терминала.'
 
 if ! ensure_format_dependencies; then
@@ -442,12 +508,17 @@ if ! ensure_format_dependencies; then
     exit 0
 fi
 assert_same_target
-printf '\nПродолжаем с выбранным USB /dev/%s.\n' "$disk"
-checksum=$(printf '%s' "$fingerprint" | /usr/bin/shasum -a 256)
-confirm="ERASE /dev/$disk $disk_size ${checksum:0:12}"
-printf 'Оставьте флешку подключённой до завершения. Для стирания введите строку целиком\n%s\n> ' "$confirm"
-IFS= read -r answer || die 'Подтверждение не введено.'
-[[ $answer == "$confirm" ]] || die 'Подтверждение не совпало. Диск не изменён.'
+printf '\nВсе разделы и файлы на флешке %s будут удалены.\n' "$selected_title"
+while :; do
+    printf 'Введите erase для очистки или 0 для отмены: '
+    if ! IFS= read -r answer; then answer=0; fi
+    case "$answer" in
+        [Ee][Rr][Aa][Ss][Ee]) break ;;
+        0|'') printf 'Очистка отменена. Данные на флешке сохранены.\n'; exit 0 ;;
+        *) printf 'Введите erase или 0.\n' >&2 ;;
+    esac
+done
+assert_same_target
 lock_path="/private/tmp/keenetic-usb-prepare.$disk.lock"
 /bin/mkdir "$lock_path" 2>/dev/null || die "Подготовка этого диска уже запущена или после прерванного запуска осталась папка $lock_path."
 lock_dir=$lock_path
