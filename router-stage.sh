@@ -17,7 +17,7 @@ usb_source() {
     printf '%s\n' "$device"
 }
 
-source_device=$(usb_source) || fail 'Need Entware /opt on a mounted EXT4 USB partition.'
+source_device=$(usb_source) || fail 'Нужна флешка с EXT4 и установленным Entware, смонтированная как /opt.'
 directory=/opt/etc/keenusb
 [ "$(readlink -f /opt/etc)" = /opt/etc ] || fail 'Unexpected Entware etc path.'
 [ ! -L "$directory" ] || fail 'Unexpected profile directory symlink.'
@@ -35,20 +35,24 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
 case "${1:-}" in
-    profile)
+    profile|profile-stdin)
         [ "$(usb_source)" = "$source_device" ] || fail 'The USB mount changed.'
         destination=$directory/pending-profile.txt
         temporary=$(mktemp "$directory/.profile.XXXXXX")
-        tty_state=$(stty -g </dev/tty) || fail 'An SSH terminal is required.'
-        printf 'Paste VLESS URI or HTTPS subscription (hidden): ' >/dev/tty
-        stty -echo </dev/tty
-        IFS= read -r value </dev/tty || fail 'Input cancelled.'
-        stty "$tty_state" </dev/tty
-        tty_state=''
-        printf '\n' >/dev/tty
-        case "$value" in vless://?* | https://?*) ;; *) fail 'Unsupported URI prefix.' ;; esac
-        case "$value" in *[[:space:][:cntrl:]]*) fail 'A URI must fit on one line.' ;; esac
-        [ "${#value}" -le 16384 ] || fail 'The URI exceeds the input limit.'
+        if [ "$1" = profile-stdin ]; then
+            IFS= read -r value <&3 || fail 'Не получена ссылка. Повторите со скрытым вводом после входа по SSH.'
+        else
+            tty_state=$(stty -g </dev/tty) || fail 'Для скрытого ввода требуется SSH-терминал.'
+            printf 'Вставь ссылку VLESS или HTTPS-подписку (скрытый ввод): ' >/dev/tty
+            stty -echo </dev/tty
+            IFS= read -r value </dev/tty || fail 'Ввод отменён.'
+            stty "$tty_state" </dev/tty
+            tty_state=''
+            printf '\n' >/dev/tty
+        fi
+        case "$value" in vless://?* | https://?*) ;; *) fail 'Нужна ссылка vless:// или HTTPS-адрес подписки.' ;; esac
+        case "$value" in *[[:space:][:cntrl:]]*) fail 'Ссылка должна быть одной строкой.' ;; esac
+        [ "${#value}" -le 16384 ] || fail 'Ссылка длиннее допустимого.'
         printf '%s\n' "$value" >"$temporary"
         unset value
         ;;
@@ -69,8 +73,8 @@ if [ -e "$destination" ] || [ -L "$destination" ]; then
     backup=$(mktemp "$directory/.previous.XXXXXX")
     cp "$destination" "$backup"
     chmod 600 "$backup"
-    printf 'Previous draft saved as %s\n' "${backup##*/}"
+    printf 'Предыдущий черновик сохранён как %s\n' "${backup##*/}"
 fi
 mv -f "$temporary" "$destination"
 temporary=''
-printf 'Draft saved in %s. Live settings were not changed.\n' "$destination"
+printf 'Черновик сохранён на USB в %s. Действующие настройки не менялись.\n' "$destination"

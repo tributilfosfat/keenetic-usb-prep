@@ -15,10 +15,10 @@ import (
 
 const usage = `Usage: profilecheck [--syntax-only] [--xray PATH] [--curl PATH]
 
-Read a VLESS URI or HTTPS subscription URL from stdin. Feed stdin from a
-hidden-input prompt. The command checks up to five distinct TCP/RAW VLESS
-profiles, using an HTTPS probe through local Xray by default. Exit status 0
-means at least one profile passed. --syntax-only never probes a VLESS server.
+Ссылка VLESS или HTTPS-подписка передаётся скрытым вводом через stdin.
+Проверяется до пяти уникальных профилей TCP/RAW. По умолчанию выполняется
+HTTPS-проверка через Xray. Если его нет, используется временная сборка.
+--syntax-only проверяет формат и не подключается к VLESS-серверу.
 `
 
 func main() {
@@ -37,11 +37,24 @@ func run(ctx context.Context, args []string, input io.Reader, output, errorOutpu
 		fmt.Fprint(output, usage)
 		return 0
 	} else if err != nil || flags.NArg() != 0 {
-		fmt.Fprintln(errorOutput, "Invalid command line. Supply credentials only through stdin. Use --help for options.")
+		fmt.Fprintln(errorOutput, "Передавайте ссылку через скрытый ввод, доступные параметры показывает --help.")
 		return 2
 	}
 
-	xray, err := findExecutable(*xrayName, "xray", !*syntaxOnly)
+	profiles, skipped, err := readProfiles(ctx, input)
+	if err != nil {
+		fmt.Fprintf(errorOutput, "Результат: формат или тип ссылки не подошёл либо подписка недоступна. %s.\n", profileInputMessage(err))
+		return 1
+	}
+	fmt.Fprintf(output, "Формат принят. Поддерживаемых профилей для проверки: %d.\n", len(profiles))
+	if skipped != 0 {
+		fmt.Fprintf(output, "Неподдерживаемых или некорректных записей среди просмотренных: %d.\n", skipped)
+	}
+	if *syntaxOnly && *xrayName == "" {
+		fmt.Fprintln(output, "Результат: ссылка пригодна по формату. Работоспособность соединения ещё не проверена.")
+		return 0
+	}
+	xray, err := findExecutable(*xrayName, "xray", false)
 	if err != nil {
 		fmt.Fprintln(errorOutput, err)
 		return 1
@@ -53,38 +66,48 @@ func run(ctx context.Context, args []string, input io.Reader, output, errorOutpu
 			fmt.Fprintln(errorOutput, err)
 			return 1
 		}
-	}
-
-	profiles, skipped, err := readProfiles(ctx, input)
-	if err != nil {
-		fmt.Fprintln(errorOutput, err)
-		return 1
+		if xray == "" {
+			fmt.Fprintln(output, "Скачиваем временный Xray для этой проверки. Он будет удалён после завершения.")
+			var cleanup func()
+			xray, cleanup, err = temporaryXray(ctx)
+			if err != nil {
+				fmt.Fprintf(errorOutput, "Подключение не проверено: %s.\n", err)
+				return 1
+			}
+			defer cleanup()
+		}
 	}
 	passed := 0
 	for index, p := range profiles {
 		if ctx.Err() != nil {
-			fmt.Fprintln(errorOutput, "Verification interrupted.")
+			fmt.Fprintln(errorOutput, "Проверка прервана.")
 			return 1
 		}
-		status, err := checkProfile(ctx, p, xray, curl, *syntaxOnly)
-		if err != nil {
-			fmt.Fprintf(output, "Profile %d: FAIL (%s)\n", index+1, err)
+		fmt.Fprintf(output, "Профиль %d: ", index+1)
+		if err := testConfig(ctx, xray, p); err != nil {
+			fmt.Fprintln(output, "формат принят, но Xray не принял конфигурацию этого профиля.")
 			continue
 		}
-		passed++
-		fmt.Fprintf(output, "Profile %d: PASS (%s)\n", index+1, status)
-		if p.HybridHint {
-			fmt.Fprintln(output, "  REALITY hybrid key exchange hint present; negotiated TLS group was not measured.")
+		if *syntaxOnly {
+			fmt.Fprintln(output, "настройки приняты Xray. Подключение не проверялось.")
+		} else if err := probeProfile(ctx, xray, curl, p); err != nil {
+			fmt.Fprintln(output, "настройки приняты Xray, но HTTPS через туннель из этой сети не прошёл.")
+			continue
+		} else {
+			fmt.Fprintln(output, "работает. HTTPS-запрос через VLESS прошёл.")
 		}
+		passed++
 	}
 	if ctx.Err() != nil {
-		fmt.Fprintln(errorOutput, "Verification interrupted.")
+		fmt.Fprintln(errorOutput, "Проверка прервана.")
 		return 1
 	}
-	fmt.Fprintf(output, "Checked %d, passed %d, failed %d, unsupported or invalid %d in inspected input.\n",
-		len(profiles), passed, len(profiles)-passed, skipped)
 	if passed == 0 {
+		fmt.Fprintln(output, "Результат: ни один профиль не прошёл выбранную проверку.")
 		return 1
+	}
+	if !*syntaxOnly {
+		fmt.Fprintf(output, "Результат: подключение работает у %d из %d проверенных профилей.\n", passed, len(profiles))
 	}
 	return 0
 }
@@ -96,7 +119,7 @@ func findExecutable(explicit, fallback string, required bool) (string, error) {
 	}
 	path, err := exec.LookPath(name)
 	if err != nil && (explicit != "" || required) {
-		return "", fmt.Errorf("%s is required; supply a valid path with --%s", fallback, fallback)
+		return "", fmt.Errorf("для этой проверки нужен %s, укажите действительный путь (--%s)", fallback, fallback)
 	}
 	return path, nil
 }
@@ -136,20 +159,18 @@ func readProfiles(ctx context.Context, input io.Reader) ([]profile, int, error) 
 	return []profile{p}, 0, nil
 }
 
-func checkProfile(ctx context.Context, p profile, xray, curl string, syntaxOnly bool) (string, error) {
-	if xray != "" {
-		if err := testConfig(ctx, xray, p); err != nil {
-			return "", err
-		}
+func profileInputMessage(err error) string {
+	message := err.Error()
+	switch {
+	case strings.Contains(message, "subscription contains"):
+		return "в подписке нет поддерживаемых TCP/RAW VLESS-профилей"
+	case strings.Contains(message, "redirect"):
+		return "подписка перенаправляет запрос, нужна конечная HTTPS-ссылка"
+	case strings.Contains(message, "subscription"):
+		return "проверьте адрес подписки и доступность её сервера"
+	case strings.Contains(message, "unsupported"), strings.Contains(message, "only "):
+		return "в этом мастере поддерживаются VLESS TCP/RAW с TLS или REALITY"
+	default:
+		return "вставьте целиком одну ссылку vless:// или HTTPS-адрес подписки"
 	}
-	if syntaxOnly {
-		if xray == "" {
-			return "profile parser only; Xray unavailable", nil
-		}
-		return "Xray configuration test; no traffic probe", nil
-	}
-	if err := probeProfile(ctx, xray, curl, p); err != nil {
-		return "", err
-	}
-	return "HTTPS 204 through VLESS", nil
 }

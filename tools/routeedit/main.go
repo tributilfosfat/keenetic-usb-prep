@@ -19,16 +19,6 @@ type rule struct {
 	Match  string `json:"match"`
 }
 
-var protected = []rule{
-	{"local", "direct", "geoip:private"},
-	{"ru-zone", "direct", "domain:ru"},
-	{"rf-zone", "direct", "domain:xn--p1ai"},
-	{"ru-government", "direct", "geosite:category-gov-ru"},
-	{"avito", "direct", "geosite:avito"},
-	{"ozon", "direct", "geosite:ozon"},
-	{"ru-ip", "direct", "geoip:ru"},
-}
-
 var safeID = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 var safeDomainLabel = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 
@@ -57,11 +47,11 @@ func validateRules(rules []rule) error {
 	ids, matches := make(map[string]bool), make(map[string]bool)
 	for _, item := range rules {
 		if !safeID.MatchString(item.ID) || protectedRule(item) || ids[item.ID] || matches[item.Match] {
-			return errors.New("duplicate, reserved, or malformed rule ID or match")
+			return errors.New("такое условие уже есть, защищено или введено неверно")
 		}
 		ids[item.ID], matches[item.Match] = true, true
-		if item.Target != "direct" && item.Target != "proxy" {
-			return errors.New("target must be direct or proxy")
+		if item.Target != "direct" && item.Target != "proxy" && item.Target != "block" {
+			return errors.New("неизвестное действие маршрута")
 		}
 		kind, value, ok := strings.Cut(item.Match, ":")
 		if !ok || !validMatch(kind, value) {
@@ -186,8 +176,12 @@ func rulesForXray(editable []rule) []xrayRule {
 }
 
 func run(state, baseline string, args []string, output io.Writer) error {
+	return runWithInput(state, baseline, args, os.Stdin, output)
+}
+
+func runWithInput(state, baseline string, args []string, input io.Reader, output io.Writer) error {
 	if state == "" || baseline == "" || filepath.Clean(state) == filepath.Clean(baseline) || len(args) == 0 {
-		return errors.New("usage: routeedit --state FILE --base FILE show|add|remove|export")
+		return errors.New("usage: routeedit --state FILE --base FILE show|add-menu|remove-menu|add|remove|export")
 	}
 	switch args[0] {
 	case "show", "export":
@@ -199,24 +193,33 @@ func run(state, baseline string, args []string, output io.Writer) error {
 			return err
 		}
 		if args[0] == "export" {
-			return encode(output, map[string]any{"routing": map[string]any{
-				"domainStrategy": "AsIs", "rules": rulesForXray(rules),
-			}})
-		}
-		for _, group := range []struct {
-			name  string
-			rules []rule
-		}{{"Protected", protected}, {"Editable", rules}} {
-			fmt.Fprintln(output, group.name)
-			for _, item := range group.rules {
-				fmt.Fprintf(output, "  %-16s %-6s %s\n", item.ID, item.Target, item.Match)
+			config := map[string]any{"routing": map[string]any{
+				"domainStrategy": "IPOnDemand", "rules": rulesForXray(rules),
+			}}
+			for _, item := range rules {
+				if item.Target == "block" {
+					config["outbounds"] = []map[string]string{{"protocol": "blackhole", "tag": "block"}}
+					break
+				}
 			}
+			return encode(output, config)
 		}
-		fmt.Fprintln(output, "Default: proxy (TCP and UDP)")
+		fmt.Fprintln(output, "Защищённые правила. Всегда напрямую:")
+		for _, item := range protected {
+			fmt.Fprintf(output, "  • %s\n", friendlyMatch(item.Match))
+		}
+		fmt.Fprintln(output, "\nПравила, которые можно менять:")
+		showEditable(output, rules)
+		fmt.Fprintln(output, "По умолчанию остальной TCP/UDP идёт через туннель.")
 		return nil
+	case "add-menu", "remove-menu":
+		if len(args) != 1 {
+			return errors.New("лишние аргументы")
+		}
+		return routingMenu(state, baseline, args[0], input, output)
 	case "add":
 		if len(args) != 4 {
-			return errors.New("usage: add ID direct|proxy MATCH")
+			return errors.New("usage: add ID direct|proxy|block MATCH")
 		}
 		return editState(state, baseline, func(rules []rule) ([]rule, error) {
 			return append(rules, rule{args[1], args[2], args[3]}), nil

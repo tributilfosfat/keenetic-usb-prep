@@ -1,3 +1,11 @@
 [
-  {"id":"whatsapp","target":"proxy","match":"geosite:whatsapp"}
+  {"id":"whatsapp","target":"proxy","match":"geosite:whatsapp"},
+  {"id":"facebook","target":"proxy","match":"geosite:facebook"},
+  {"id":"kujiale","target":"proxy","match":"domain:kujiale.com"},
+  {"id":"china-domains","target":"direct","match":"geosite:cn"},
+  {"id":"china-ip","target":"direct","match":"geoip:cn"},
+  {"id":"uz-zone","target":"direct","match":"domain:uz"},
+  {"id":"apple","target":"direct","match":"domain:apple.com"},
+  {"id":"zoom","target":"direct","match":"domain:zoom.us"},
+  {"id":"deepseek","target":"direct","match":"domain:deepseek.com"}
 ]
