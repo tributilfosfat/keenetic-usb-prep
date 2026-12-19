@@ -19,15 +19,13 @@ usb_source() {
 
 source_device=$(usb_source) || fail 'Нужна флешка с EXT4 и установленным Entware, смонтированная как /opt.'
 directory=/opt/etc/keenusb
-[ "$(readlink -f /opt/etc)" = /opt/etc ] || fail 'Unexpected Entware etc path.'
-[ ! -L "$directory" ] || fail 'Unexpected profile directory symlink.'
+[ "$(readlink -f /opt/etc)" = /opt/etc ] || fail 'Путь /opt/etc у Entware отличается от ожидаемого. Запись остановлена.'
+[ ! -L "$directory" ] || fail 'Каталог черновиков на USB оказался символической ссылкой. Запись остановлена.'
 mkdir -p -m 700 "$directory"
 chmod 700 "$directory"
 
 temporary=''
-tty_state=''
 cleanup() {
-    if [ -n "$tty_state" ]; then stty "$tty_state" </dev/tty 2>/dev/null || :; fi
     if [ -n "$temporary" ]; then rm -f "$temporary"; fi
 }
 trap cleanup EXIT
@@ -35,21 +33,11 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
 case "${1:-}" in
-    profile|profile-stdin)
-        [ "$(usb_source)" = "$source_device" ] || fail 'The USB mount changed.'
+    profile-stdin)
+        [ "$(usb_source)" = "$source_device" ] || fail 'Флешка в /opt сменилась во время подключения.'
         destination=$directory/pending-profile.txt
         temporary=$(mktemp "$directory/.profile.XXXXXX")
-        if [ "$1" = profile-stdin ]; then
-            IFS= read -r value <&3 || fail 'Не получена ссылка. Повторите со скрытым вводом после входа по SSH.'
-        else
-            tty_state=$(stty -g </dev/tty) || fail 'Для скрытого ввода требуется SSH-терминал.'
-            printf 'Вставь ссылку VLESS или HTTPS-подписку (скрытый ввод): ' >/dev/tty
-            stty -echo </dev/tty
-            IFS= read -r value </dev/tty || fail 'Ввод отменён.'
-            stty "$tty_state" </dev/tty
-            tty_state=''
-            printf '\n' >/dev/tty
-        fi
+        IFS= read -r value <&3 || fail 'Черновик не записан: ссылка не дошла до оболочки Entware.'
         case "$value" in vless://?* | https://?*) ;; *) fail 'Нужна ссылка vless:// или HTTPS-адрес подписки.' ;; esac
         case "$value" in *[[:space:][:cntrl:]]*) fail 'Ссылка должна быть одной строкой.' ;; esac
         [ "${#value}" -le 16384 ] || fail 'Ссылка длиннее допустимого.'
@@ -59,15 +47,15 @@ case "${1:-}" in
     routes)
         destination=$directory/pending-routing.json
         temporary=$(mktemp "$directory/.routing.XXXXXX")
-        [ -n "${2:-}" ] || fail 'Missing routing draft.'
-        printf '%s' "$2" | base64 -d >"$temporary" || fail 'Invalid routing draft encoding.'
-        [ -s "$temporary" ] || fail 'Empty routing draft.'
+        [ -n "${2:-}" ] || fail 'Черновик маршрутов не получен.'
+        printf '%s' "$2" | base64 -d >"$temporary" || fail 'Не удалось прочитать черновик маршрутов.'
+        [ -s "$temporary" ] || fail 'Получен пустой черновик маршрутов.'
         ;;
     *) fail 'Unknown staging operation.' ;;
 esac
 
 chmod 600 "$temporary"
-[ "$(usb_source)" = "$source_device" ] || fail 'The USB mount changed.'
+[ "$(usb_source)" = "$source_device" ] || fail 'Флешка в /opt сменилась во время подключения.'
 if [ -e "$destination" ] || [ -L "$destination" ]; then
     [ -f "$destination" ] && [ ! -L "$destination" ] || fail 'Unexpected staging target.'
     backup=$(mktemp "$directory/.previous.XXXXXX")
@@ -78,3 +66,4 @@ fi
 mv -f "$temporary" "$destination"
 temporary=''
 printf 'Черновик сохранён на USB в %s. Действующие настройки не менялись.\n' "$destination"
+printf 'KEENUSB_DRAFT_SAVED\n'

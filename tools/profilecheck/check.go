@@ -16,6 +16,23 @@ import (
 
 const probeURL = "https://www.gstatic.com/generate_204"
 
+var errHTTPSProbe = errors.New("Тестовый HTTPS-запрос через VLESS не прошёл. Сервер не вернул ожидаемый ответ 204.")
+
+func installedXrayVersion(ctx context.Context, xray string) (string, error) {
+	checkCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(checkCtx, xray, "version")
+	output, err := cmd.Output()
+	if err != nil {
+		return "", errors.New("Xray не запустился или не ответил на запрос версии")
+	}
+	fields := strings.Fields(string(output))
+	if len(fields) < 2 || fields[0] != "Xray" {
+		return "", errors.New("выбранный файл не сообщил версию Xray")
+	}
+	return fields[1], nil
+}
+
 func xrayConfig(p profile, address string, socksPort int) ([]byte, error) {
 	settings := map[string]any{"network": "tcp", "security": p.Security}
 	security := map[string]any{"serverName": p.ServerName}
@@ -64,17 +81,24 @@ func xrayConfig(p profile, address string, socksPort int) ([]byte, error) {
 
 func testConfig(ctx context.Context, xray string, p profile) error {
 	if p.PQVerify != "" && !supportsMLDSA(ctx, xray) {
-		return errors.New("Xray does not report ML-DSA-65 support for this profile")
+		return errors.New("Этот Xray не поддерживает параметр mldsa65Verify в ссылке.")
 	}
 	config, err := xrayConfig(p, p.Address, 0)
 	if err != nil {
-		return errors.New("could not build the Xray configuration")
+		return errors.New("Мастер не смог собрать настройки для этого профиля.")
 	}
 	testCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	cmd := xrayCommand(testCtx, xray, config, true)
 	if err := cmd.Run(); err != nil {
-		return errors.New("Xray rejected the configuration or could not start")
+		if testCtx.Err() != nil {
+			return errors.New("Xray вовремя не закончил проверку настроек.")
+		}
+		var exitError *exec.ExitError
+		if errors.As(err, &exitError) {
+			return errors.New("Xray отклонил настройки профиля. Соединение не проверялось.")
+		}
+		return errors.New("Не удалось запустить Xray для проверки настроек.")
 	}
 	return nil
 }
@@ -103,7 +127,7 @@ func probeProfile(ctx context.Context, xray, curl string, p profile) error {
 	addresses, err := resolvePublic(lookupCtx, p.Address)
 	cancelLookup()
 	if err != nil {
-		return err
+		return errors.New("Адрес VLESS-сервера не определился как публичный. До HTTPS-запроса проверка не дошла.")
 	}
 	address := addresses[0].Unmap()
 	for _, candidate := range addresses {
@@ -119,21 +143,21 @@ func probeProfile(ctx context.Context, xray, curl string, p profile) error {
 func probeAtAddress(ctx context.Context, xray, curl string, p profile, address string) error {
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
-		return errors.New("could not reserve a loopback probe port")
+		return errors.New("Не удалось открыть локальный порт для проверки.")
 	}
 	port := listener.Addr().(*net.TCPAddr).Port
 	if err := listener.Close(); err != nil {
-		return errors.New("could not release the reserved probe port")
+		return errors.New("Не удалось освободить локальный порт для Xray.")
 	}
 	config, err := xrayConfig(p, address, port)
 	if err != nil {
-		return errors.New("could not build the Xray probe configuration")
+		return errors.New("Мастер не смог собрать настройки пробного соединения.")
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	command := xrayCommand(probeCtx, xray, config, false)
 	if err := command.Start(); err != nil {
 		cancel()
-		return errors.New("could not start the temporary Xray process")
+		return errors.New("Не удалось запустить Xray для пробного соединения.")
 	}
 	done := make(chan struct{})
 	go func() {
@@ -146,7 +170,7 @@ func probeAtAddress(ctx context.Context, xray, curl string, p profile, address s
 	}()
 	endpoint := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	if !waitForListener(probeCtx, done, endpoint) {
-		return errors.New("temporary Xray SOCKS did not start")
+		return errors.New("Локальный прокси Xray не запустился. До HTTPS-запроса проверка не дошла.")
 	}
 	probe := exec.CommandContext(probeCtx, curl, "--disable", "--silent", "--fail",
 		"--noproxy", "", "--socks5-hostname", endpoint, "--proto", "=https",
@@ -154,15 +178,15 @@ func probeAtAddress(ctx context.Context, xray, curl string, p profile, address s
 		"--write-out", "%{http_code}", "--url", probeURL)
 	probe.Stderr = io.Discard
 	output, err := probe.Output()
-	if err != nil || strings.TrimSpace(string(output)) != "204" {
-		return errors.New("HTTPS probe through VLESS failed")
-	}
 	select {
 	case <-done:
-		return errors.New("temporary Xray stopped during the probe")
+		return errors.New("Xray завершился во время пробного запроса.")
 	default:
-		return nil
 	}
+	if err != nil || strings.TrimSpace(string(output)) != "204" {
+		return errHTTPSProbe
+	}
+	return nil
 }
 
 func waitForListener(ctx context.Context, done <-chan struct{}, endpoint string) bool {

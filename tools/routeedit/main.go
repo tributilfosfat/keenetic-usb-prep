@@ -160,19 +160,23 @@ func rulesForXray(editable []rule) []xrayRule {
 	all := append(append([]rule{}, protected...), editable...)
 	result := make([]xrayRule, 0, len(all)+1)
 	for _, item := range all {
-		out := xrayRule{Type: "field", OutboundTag: item.Target}
-		kind, value, _ := strings.Cut(item.Match, ":")
-		switch kind {
-		case "cidr":
-			out.IP = []string{value}
-		case "geoip":
-			out.IP = []string{item.Match}
-		default:
-			out.Domain = []string{item.Match}
-		}
-		result = append(result, out)
+		result = append(result, toXrayRule(item))
 	}
 	return append(result, xrayRule{Type: "field", OutboundTag: "proxy", Network: "tcp,udp"})
+}
+
+func toXrayRule(item rule) xrayRule {
+	out := xrayRule{Type: "field", OutboundTag: item.Target}
+	kind, value, _ := strings.Cut(item.Match, ":")
+	switch kind {
+	case "cidr":
+		out.IP = []string{value}
+	case "geoip":
+		out.IP = []string{item.Match}
+	default:
+		out.Domain = []string{item.Match}
+	}
+	return out
 }
 
 func run(state, baseline string, args []string, output io.Writer) error {
@@ -181,7 +185,7 @@ func run(state, baseline string, args []string, output io.Writer) error {
 
 func runWithInput(state, baseline string, args []string, input io.Reader, output io.Writer) error {
 	if state == "" || baseline == "" || filepath.Clean(state) == filepath.Clean(baseline) || len(args) == 0 {
-		return errors.New("usage: routeedit --state FILE --base FILE show|add-menu|remove-menu|add|remove|export")
+		return errors.New("usage: routeedit --state FILE --base FILE show|add-menu|edit-menu|remove-menu|add|remove|export")
 	}
 	switch args[0] {
 	case "show", "export":
@@ -206,13 +210,13 @@ func runWithInput(state, baseline string, args []string, input io.Reader, output
 		}
 		fmt.Fprintln(output, "Защищённые правила. Всегда напрямую:")
 		for _, item := range protected {
-			fmt.Fprintf(output, "  • %s\n", friendlyMatch(item.Match))
+			fmt.Fprintf(output, "  • %s\n", displayedRule(item))
 		}
 		fmt.Fprintln(output, "\nПравила, которые можно менять:")
 		showEditable(output, rules)
-		fmt.Fprintln(output, "По умолчанию остальной TCP/UDP идёт через туннель.")
+		fmt.Fprintln(output, "По умолчанию остальной TCP/UDP идёт через туннель  [NETWORK tcp,udp · outboundTag=proxy]")
 		return nil
-	case "add-menu", "remove-menu":
+	case "add-menu", "edit-menu", "remove-menu":
 		if len(args) != 1 {
 			return errors.New("лишние аргументы")
 		}

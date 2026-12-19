@@ -1,0 +1,4 @@
+d2b0206e3f6d37cd2fff74ce2cf649cc49a22b508b039cc6a74a43a98e72ce93  keenetic-usb-prep-macos-amd64.zip
+544295673dce8753dc11ffa2606ba800f061d53272961d623647d27602be98f6  keenetic-usb-prep-macos-arm64.zip
+13e4619ab4631cb0ec470b198a5979941c970ab73ebcc4f3f14464e46dfe5716  keenetic-usb-prep-windows-amd64.zip
+e2ba71bea23f8161f8043abf9b9924b2489f21c30a660b9be20e3818bd996296  keenetic-usb-prep-windows-arm64.zip

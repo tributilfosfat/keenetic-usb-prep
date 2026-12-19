@@ -2,13 +2,16 @@ package main
 
 import (
 	"bufio"
-	"crypto/sha256"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var labels = map[string]string{
@@ -47,12 +50,21 @@ func routeDescription(item rule) string {
 	return friendlyMatch(item.Match) + " → " + action
 }
 
+func displayedRule(item rule) string {
+	outbound := toXrayRule(item)
+	field, values := "DOMAIN", outbound.Domain
+	if len(outbound.IP) != 0 {
+		field, values = "IP", outbound.IP
+	}
+	return fmt.Sprintf("%s  [%s %s · outboundTag=%s]", routeDescription(item), field, strings.Join(values, ", "), outbound.OutboundTag)
+}
+
 func showEditable(out io.Writer, rules []rule) {
 	if len(rules) == 0 {
 		fmt.Fprintln(out, "  Список пуст.")
 	}
 	for i, item := range rules {
-		fmt.Fprintf(out, "  %d  %s\n", i+1, routeDescription(item))
+		fmt.Fprintf(out, "  %d  %s\n", i+1, displayedRule(item))
 	}
 }
 
@@ -65,67 +77,104 @@ func routingMenu(state, baseline, action string, input io.Reader, out io.Writer)
 		}
 		return strings.TrimSpace(reader.Text())
 	}
-	choose := func(prompt string, max int) int {
+	choose := func(prompt string, max, ifEmpty int) int {
 		for {
-			n, err := strconv.Atoi(read(prompt))
+			answer := read(prompt)
+			if answer == "" {
+				return ifEmpty
+			}
+			n, err := strconv.Atoi(answer)
 			if err == nil && n >= 0 && n <= max {
 				return n
 			}
 			fmt.Fprintf(out, "Введите номер от 0 до %d.\n", max)
 		}
 	}
-	if action == "remove-menu" {
+	var selected rule
+	index := -1
+	if action != "add-menu" {
 		rules, err := loadRules(state, baseline)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintln(out, "Какие правила можно удалить:")
+		if action == "edit-menu" {
+			fmt.Fprintln(out, "Какие правила можно обновить:")
+		} else {
+			fmt.Fprintln(out, "Какие правила можно удалить:")
+		}
 		showEditable(out, rules)
 		if len(rules) == 0 {
 			return nil
 		}
-		n := choose("Номер правила (0 — назад): ", len(rules))
+		n := choose("Номер правила (0 — назад): ", len(rules), 0)
 		if n == 0 {
 			return nil
 		}
-		selected := rules[n-1]
-		if err := editState(state, baseline, func(current []rule) ([]rule, error) {
-			if n > len(current) || current[n-1] != selected {
-				return nil, errors.New("список изменился, откройте удаление заново")
+		index, selected = n-1, rules[n-1]
+		if action == "remove-menu" {
+			if err := editState(state, baseline, func(current []rule) ([]rule, error) {
+				if index >= len(current) || current[index] != selected {
+					return nil, errors.New("список изменился, откройте удаление заново")
+				}
+				return append(current[:index], current[index+1:]...), nil
+			}); err != nil {
+				return err
 			}
-			return append(current[:n-1], current[n:]...), nil
-		}); err != nil {
-			return err
-		}
-		fmt.Fprintf(out, "Удалено: %s.\n", routeDescription(selected))
-		return nil
-	}
-	fmt.Fprintln(out, "Куда отправлять трафик?\n  1  Напрямую\n  2  Через туннель\n  3  Блокировать\n  0  Назад")
-	n := choose("Действие: ", 3)
-	if n == 0 {
-		return nil
-	}
-	target := []string{"", "direct", "proxy", "block"}[n]
-	fmt.Fprintln(out, "Что добавить?\n  1  Домен вместе с поддоменами\n  2  Только этот домен\n  3  IP-адрес или подсеть\n  4  Категорию доменов GeoSite\n  5  Страну по GeoIP\n  0  Назад")
-	n = choose("Тип: ", 5)
-	if n == 0 {
-		return nil
-	}
-	kind := []string{"", "domain", "full", "cidr", "geosite", "geoip"}[n]
-	prompt := []string{"", "Домен, например example.org или *.example.org (0 — назад): ", "Имя, например login.example.org (0 — назад): ", "Адрес или подсеть, например 203.0.113.8 или 203.0.113.0/24 (0 — назад): ", "Имя категории, например whatsapp (0 — назад): ", "Код страны, например jp (0 — назад): "}[n]
-	for {
-		raw := read(prompt)
-		if raw == "0" {
+			fmt.Fprintf(out, "Удалено: %s.\n", routeDescription(selected))
 			return nil
 		}
-		value, ok := normalizeMenuValue(kind, raw)
-		if !ok {
-			fmt.Fprintln(out, "Не удалось разобрать значение. Сверьтесь с примером.")
-			continue
+		fmt.Fprintf(out, "Сейчас: %s\n", displayedRule(selected))
+	}
+
+	fmt.Fprintln(out, "Куда отправлять трафик?\n  1  Напрямую\n  2  Через туннель\n  3  Блокировать\n  0  Назад")
+	targets := []string{"", "direct", "proxy", "block"}
+	defaultTarget := 0
+	for number, target := range targets {
+		if selected.Target == target {
+			defaultTarget = number
 		}
-		match := kind + ":" + value
-		sum := sha256.Sum256([]byte(match))
-		item := rule{fmt.Sprintf("user-%x", sum[:8]), target, match}
+	}
+	prompt := "Действие: "
+	if index >= 0 {
+		prompt = fmt.Sprintf("Действие [%d, Enter — оставить]: ", defaultTarget)
+	}
+	n := choose(prompt, 3, defaultTarget)
+	if n == 0 {
+		return nil
+	}
+	target := targets[n]
+
+	fmt.Fprintln(out, "По какому условию?\n  1  Домен вместе с поддоменами\n  2  Только этот домен\n  3  IP-адрес или подсеть\n  4  Категория доменов GeoSite\n  5  Страна по GeoIP")
+	prompt, maxType, defaultType := "Тип: ", 5, 0
+	if index >= 0 {
+		fmt.Fprintln(out, "  6  Оставить текущее условие")
+		prompt, maxType, defaultType = "Тип [6, Enter — оставить]: ", 6, 6
+	}
+	fmt.Fprintln(out, "  0  Назад")
+	n = choose(prompt, maxType, defaultType)
+	if n == 0 {
+		return nil
+	}
+	match := selected.Match
+	if n != 6 {
+		kind := []string{"", "domain", "full", "cidr", "geosite", "geoip"}[n]
+		prompt := []string{"", "Домен, например example.org или *.example.org (0 — назад): ", "Имя, например login.example.org (0 — назад): ", "Адрес или подсеть, например 203.0.113.8 или 203.0.113.0/24 (0 — назад): ", "Имя категории, например whatsapp (0 — назад): ", "Код страны, например jp (0 — назад): "}[n]
+		for {
+			raw := read(prompt)
+			if raw == "0" {
+				return nil
+			}
+			value, ok := normalizeMenuValue(kind, raw)
+			if ok {
+				match = kind + ":" + value
+				break
+			}
+			fmt.Fprintln(out, "Не удалось разобрать значение. Сверьтесь с примером.")
+		}
+	}
+
+	if index < 0 {
+		item := rule{"user-" + strings.ToLower(rand.Text()), target, match}
 		if err := editState(state, baseline, func(rules []rule) ([]rule, error) {
 			return append(rules, item), nil
 		}); err != nil {
@@ -134,10 +183,59 @@ func routingMenu(state, baseline, action string, input io.Reader, out io.Writer)
 		fmt.Fprintf(out, "Добавлено: %s. Правило сохранено только в локальном списке.\n", routeDescription(item))
 		return nil
 	}
+
+	item := rule{selected.ID, target, match}
+	if item == selected {
+		fmt.Fprintln(out, "Правило осталось прежним.")
+		return nil
+	}
+	fmt.Fprintf(out, "Будет: %s\n", displayedRule(item))
+	if choose("1 — сохранить, 0 — отменить: ", 1, 0) == 0 {
+		return nil
+	}
+	var backup string
+	if err := editState(state, baseline, func(current []rule) ([]rule, error) {
+		if index >= len(current) || current[index] != selected {
+			return nil, errors.New("список изменился, откройте обновление заново")
+		}
+		next := append([]rule(nil), current...)
+		next[index] = item
+		if err := validateRules(next); err != nil {
+			return nil, err
+		}
+		var err error
+		backup, err = backupRoutes(state, current)
+		if err != nil {
+			return nil, fmt.Errorf("не удалось сделать копию маршрутов: %w", err)
+		}
+		return next, nil
+	}); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "Обновлено: %s. Изменение сохранено в локальном списке.\nКопия прежнего списка: %s\n", routeDescription(item), backup)
+	fmt.Fprintf(out, "Для отката закройте мастер и замените этой копией %s.\n", state)
+	return nil
+}
+
+func backupRoutes(state string, current []rule) (string, error) {
+	timestamp := time.Now().UTC().Format("20060102T150405Z")
+	copyFile, err := os.CreateTemp(filepath.Dir(state), "routes-before-edit-"+timestamp+"-*.json")
+	if err != nil {
+		return "", err
+	}
+	err = encode(copyFile, current)
+	if closeErr := copyFile.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(copyFile.Name())
+		return "", err
+	}
+	return copyFile.Name(), nil
 }
 
 func normalizeMenuValue(kind, value string) (string, bool) {
-	value = strings.ToLower(strings.TrimSpace(value))
+	value = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(value)), kind+":")
 	switch kind {
 	case "domain", "full":
 		if kind == "domain" {

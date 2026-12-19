@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 [CmdletBinding()]
 param([switch] $Prepare, [switch] $Plan)
 
@@ -14,17 +14,18 @@ if ($Prepare) {
     & (Join-Path $root 'prepare-windows.ps1')
     return
 }
-if ($env:OS -ne 'Windows_NT') { throw 'This menu is for Windows.' }
+if ($env:OS -ne 'Windows_NT') { throw 'Это меню предназначено для Windows.' }
 $profileCheck = Join-Path $root 'bin/profilecheck.exe'
 $routeEdit = Join-Path $root 'bin/routeedit.exe'
 $baseline = Join-Path $root 'routes-default.json'
-$state = Join-Path $env:LOCALAPPDATA 'keenetic-usb-prep/routes.json'
+$stateDirectory = Join-Path $env:LOCALAPPDATA 'keenetic-usb-prep'
+$state = Join-Path $stateDirectory 'routes.json'
 $savedProfile = $null
 $lastAddress = '192.168.1.1'
 $lastPort = '22'
 $lastLogin = 'admin'
 if (!(Test-Path -LiteralPath $profileCheck -PathType Leaf) -or !(Test-Path -LiteralPath $routeEdit -PathType Leaf)) {
-    throw 'Use the release package containing the bin directory. For USB preparation only, use -Prepare.'
+    throw 'Распакуй пакет выпуска целиком. В нём должна быть папка bin. Для одной только подготовки USB доступен параметр -Prepare.'
 }
 
 function Invoke-Route {
@@ -32,57 +33,110 @@ function Invoke-Route {
 }
 
 function Start-ConsoleProcess {
-    param([string] $File, [string] $ArgumentLine, [Security.SecureString] $Profile)
+    param([string] $File, [string] $ArgumentLine, [string] $Profile, [switch] $ReadStageOutput)
 
-    $start = New-Object System.Diagnostics.ProcessStartInfo
+    $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $File
     $start.Arguments = $ArgumentLine
     $start.UseShellExecute = $false
-    $start.RedirectStandardInput = $null -ne $Profile
+    $start.RedirectStandardInput = $PSBoundParameters.ContainsKey('Profile')
+    $start.RedirectStandardOutput = $ReadStageOutput.IsPresent
+    if ($ReadStageOutput) { $start.StandardOutputEncoding = [Text.Encoding]::UTF8 }
     $process = [Diagnostics.Process]::Start($start)
     try {
-        if ($null -ne $Profile) {
-            $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Profile)
+        if ($start.RedirectStandardInput) {
             try {
-                $process.StandardInput.Write([Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr))
-                $process.StandardInput.Write("`n")
+                $bytes = [Text.Encoding]::UTF8.GetBytes($Profile + "`n")
+                $inputPipe = $process.StandardInput.BaseStream
+                $inputPipe.Write($bytes, 0, $bytes.Length)
             } catch [IO.IOException] {
-                # The checker may have already exited with its dependency error.
+                # The child may already have printed its startup error.
             } finally {
-                [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-                $process.StandardInput.Close()
+                $process.StandardInput.BaseStream.Close()
+            }
+        }
+        $saved = $false
+        $missingShell = $false
+        if ($ReadStageOutput) {
+            # Keep stderr attached to the console so OpenSSH can prompt normally.
+            while ($null -ne ($line = $process.StandardOutput.ReadLine())) {
+                if ($line -ceq 'KEENUSB_DRAFT_SAVED') { $saved = $true; continue }
+                if ($line -match '/opt/bin/sh.*(executable not found|No such file)') { $missingShell = $true }
+                Write-Host $line
             }
         }
         $process.WaitForExit()
+        if ($ReadStageOutput) {
+            return [pscustomobject]@{ Saved = $saved; MissingShell = $missingShell }
+        }
         return $process.ExitCode
     } finally {
         $process.Dispose()
     }
 }
 
-function Invoke-ProfileCheck {
-    $profile = $null
-    if ($null -ne $script:savedProfile) {
-        switch (Read-Host '1 - use the previous link, 2 - paste another, 0 - back') {
-            '1' { $profile = $script:savedProfile.Copy() }
+function Read-ProfileLink {
+    if ($script:savedProfile) {
+        switch (Read-Host '1 — использовать прежнюю ссылку, 2 — вставить другую, 0 — назад') {
+            '1' { return $script:savedProfile }
             '2' { }
             default { return }
         }
     }
-    if ($null -eq $profile) {
-        $profile = Read-Host 'Paste a VLESS link or HTTPS subscription (hidden, Enter to cancel)' -AsSecureString
+    return ([string](Read-Host 'Вставь ссылку VLESS или HTTPS-подписку (пустой Enter — назад)')).Trim()
+}
+
+function Invoke-ProfileCheck {
+    $profile = Read-ProfileLink
+    if (!$profile) { return }
+    Write-Host 'Проверяю формат, затем автоматически проверю соединение с этого компьютера. Ctrl+C — прервать проверку.'
+    $status = Start-ConsoleProcess -File $profileCheck -ArgumentLine '' -Profile $profile
+    if ($status -eq 0 -or $status -eq 1) { $script:savedProfile = $profile }
+}
+
+function Show-Xray {
+    $xray = Get-Command xray.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($xray) {
+        Write-Host "Xray из PATH: $($xray.Source)"
+        Write-Host 'Для удаления установленной копии используй тот же способ, которым её установили.'
+    } else {
+        Write-Host 'Xray в PATH не найден.'
     }
+    Write-Host 'Если для проверки нужна копия мастера, он скачивает её во временную папку и удаляет после проверки.'
+}
+
+function Get-RoutingDraft {
+    $export = (Invoke-Route export) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or !$export) { throw 'Не удалось подготовить черновик маршрутов.' }
+    return $export
+}
+
+function Save-LocalRoutingDraft {
+    $export = Get-RoutingDraft
+    $null = [IO.Directory]::CreateDirectory($stateDirectory)
+    $name = 'routing-draft-' + [Guid]::NewGuid().ToString('N') + '.json'
+    $destination = Join-Path $stateDirectory $name
+    $temporary = "$destination.tmp"
+    $file = [IO.File]::Open($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
     try {
-        if ($profile.Length -eq 0) { return }
-        if ((Start-ConsoleProcess -File $profileCheck -ArgumentLine '--syntax-only' -Profile $profile) -ne 0) { return }
-        if ($null -ne $script:savedProfile) { $script:savedProfile.Dispose() }
-        $script:savedProfile = $profile.Copy()
-        Write-Host 'The link is saved in this session only. The connection test downloads a temporary Xray if needed.'
-        if ((Read-Host '1 - test the connection, 0 - back') -eq '1') {
-            $null = Start-ConsoleProcess -File $profileCheck -ArgumentLine '' -Profile $profile
+        try {
+            $bytes = [Text.Encoding]::UTF8.GetBytes($export + "`n")
+            $file.Write($bytes, 0, $bytes.Length)
+        } finally {
+            $file.Dispose()
         }
+        [IO.File]::Move($temporary, $destination)
     } finally {
-        $profile.Dispose()
+        [IO.File]::Delete($temporary)
+    }
+    Write-Host "Черновик Xray сохранён на компьютере:`n$destination"
+}
+
+function Save-RoutingDraft {
+    Write-Host "1  Сохранить JSON на компьютере`n2  Отправить черновик на флешку роутера по SSH`n0  Назад"
+    switch (Read-Host 'Выбор') {
+        '1' { Save-LocalRoutingDraft }
+        '2' { Send-RouterDraft routes }
     }
 }
 
@@ -93,46 +147,45 @@ function Quote-WindowsArgument {
 
 function Send-RouterDraft {
     param([ValidateSet('profile', 'routes')] [string] $Operation)
-    $ssh = Get-Command ssh.exe -CommandType Application -ErrorAction SilentlyContinue
-    if (!$ssh) { throw 'Windows OpenSSH Client is required for router login. Enable it in Optional Features.' }
-    $router = Read-Host "Router address [$script:lastAddress]"
+    $ssh = Get-Command ssh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (!$ssh) { throw 'Для входа нужен клиент OpenSSH. Его можно включить в разделе «Дополнительные компоненты» Windows.' }
+    Write-Host 'Этот шаг записывает черновик на USB. Сначала вставь EXT4-флешку с Entware и выбери её в «Менеджере пакетов OPKG».'
+    Write-Host 'Пустой Enter принимает значение в скобках.'
+    $router = Read-Host "Адрес роутера [$script:lastAddress]"
     if (!$router) { $router = $script:lastAddress }
-    if ($router -notmatch '^[A-Za-z0-9][A-Za-z0-9.-]*$') { throw 'Enter the address or hostname of the router.' }
+    if ($router -notmatch '^[A-Za-z0-9][A-Za-z0-9.-]*$') { throw 'Введи адрес или имя роутера.' }
     while ($true) {
-        $port = Read-Host "SSH port [$script:lastPort], 0 - back"
+        $port = Read-Host "Порт SSH [$script:lastPort], 0 — назад"
         if (!$port) { $port = $script:lastPort }
         if ($port -eq '0') { return }
         if ($port -notmatch '^[0-9]{1,5}$' -or [int]$port -lt 1 -or [int]$port -gt 65535) {
-            Write-Host 'Enter a port from 1 to 65535.'
+            Write-Host 'Введи номер порта от 1 до 65535.'
             continue
         }
         $client = [Net.Sockets.TcpClient]::new()
         try {
             if ($client.ConnectAsync($router, [int]$port).Wait(3000)) { break }
         } catch { } finally { $client.Dispose() }
-        Write-Host "Could not open ${router}:$port, so SSH has not reached the password prompt. Check the SSH port or enter 0."
+        Write-Host "На ${router}:$port соединение не открылось, поэтому пароля ещё не будет. Сверь порт SSH в настройках роутера или введи 0."
     }
-    $login = Read-Host "Router SSH login [$script:lastLogin]"
+    $login = Read-Host "Логин SSH [$script:lastLogin]"
     if (!$login) { $login = $script:lastLogin }
-    if ($login -notmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]*$') { throw 'Check the SSH login.' }
+    if ($login -notmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]*$') { throw 'Проверь имя пользователя SSH.' }
     $script:lastAddress = $router
     $script:lastPort = $port
     $script:lastLogin = $login
     $profile = $null
     $tty = '-tt'
-    if ($Operation -eq 'profile' -and $null -ne $script:savedProfile) {
-        switch (Read-Host '1 - send the previous link, 2 - paste another after login, 0 - back') {
-            '1' { $Operation = 'profile-stdin'; $tty = '-T'; $profile = $script:savedProfile }
-            '2' { }
-            default { return }
-        }
-    }
     $payload = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $root 'router-stage.sh')))
     $routing = ''
     if ($Operation -eq 'routes') {
-        $export = (Invoke-Route export) -join "`n"
-        if ($LASTEXITCODE -ne 0 -or !$export) { throw 'Route export failed.' }
+        $export = Get-RoutingDraft
         $routing = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($export))
+    } else {
+        $profile = Read-ProfileLink
+        if (!$profile) { return }
+        $Operation = 'profile-stdin'
+        $tty = '-T'
     }
     $remoteCommand = 'exec /opt/bin/sh -c "exec 3<&0; printf ''%s'' ''{0}'' | base64 -d | /opt/bin/sh -s -- ''{1}'' ''{2}''"' -f $payload, $Operation, $routing
     $arguments = @(
@@ -142,27 +195,36 @@ function Send-RouterDraft {
         '-o', 'NumberOfPasswordPrompts=1', '-o', 'ConnectTimeout=8', "$login@$router", $remoteCommand
     )
     $argumentLine = ($arguments | ForEach-Object { Quote-WindowsArgument $_ }) -join ' '
-    Write-Host "Connecting to ${router}:$port. If SSH asks for your password, typing it will be hidden."
-    if ((Start-ConsoleProcess -File $ssh.Source -ArgumentLine $argumentLine -Profile $profile) -ne 0) {
-        Write-Warning 'The draft was not confirmed. Check the SSH message and whether Entware is installed on the USB drive.'
+    if ($argumentLine.Length -gt 30000) { throw 'Черновик слишком большой для отправки этой командой Windows. Сохрани его как JSON на компьютере через пункт 8.' }
+    Write-Host "Подключаюсь к ${router}:$port. Если SSH попросит пароль, ввод будет скрыт."
+    $options = @{ File = $ssh.Source; ArgumentLine = $argumentLine; ReadStageOutput = $true }
+    if ($profile) { $options.Profile = $profile }
+    $status = Start-ConsoleProcess @options
+    if ($status.Saved) { return }
+    if ($status.MissingShell) {
+        Write-Warning 'Пароль принят. Черновик не записан: роутер не нашёл /opt/bin/sh. Проверь EXT4-флешку с Entware в «Менеджере пакетов OPKG».'
+    } else {
+        Write-Warning 'Сохранение не подтверждено. Прочитай сообщение SSH выше. Для отправки нужна EXT4-флешка с работающим Entware.'
     }
 }
 
-try { while ($true) {
+while ($true) {
     Write-Host @'
 
-1  Check USB requirements and list drives
-2  Prepare USB
-3  Check a VLESS link or subscription
-4  Stage a key or subscription over SSH
-5  Show routing rules
-6  Add an editable rule
-7  Delete an editable rule
-8  Save a draft of routing rules over SSH
-0  Exit
+1  Проверить зависимости USB и показать флешки
+2  Подготовить флешку
+3  Проверить ключ VLESS или подписку
+4  Отправить ключ или подписку на USB роутера
+5  Показать маршруты
+6  Добавить маршрут
+7  Удалить маршрут
+8  Сохранить черновик маршрутов (компьютер или USB роутера)
+9  Изменить существующий маршрут
+10  Проверить наличие Xray на компьютере
+0  Выйти
 '@
     try {
-        switch (Read-Host 'Select') {
+        switch (Read-Host 'Выбор') {
             '1' { & (Join-Path $root 'prepare-windows.ps1') -Plan }
             '2' { & (Join-Path $root 'prepare-windows.ps1') }
             '3' { Invoke-ProfileCheck }
@@ -170,11 +232,11 @@ try { while ($true) {
             '5' { Invoke-Route show }
             '6' { Invoke-Route add-menu }
             '7' { Invoke-Route remove-menu }
-            '8' { Send-RouterDraft routes }
+            '8' { Save-RoutingDraft }
+            '9' { Invoke-Route edit-menu }
+            '10' { Show-Xray }
             '0' { return }
-            default { Write-Host 'Choose an item from the menu.' }
+            default { Write-Host 'Выбери пункт из меню.' }
         }
     } catch { Write-Warning $_.Exception.Message }
-} } finally {
-    if ($null -ne $savedProfile) { $savedProfile.Dispose() }
 }

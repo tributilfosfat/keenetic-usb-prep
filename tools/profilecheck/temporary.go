@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -27,7 +28,7 @@ var xrayAssets = map[string]xrayAsset{
 	"windows/arm64": {"Xray-windows-arm64-v8a.zip", "9fdd48ff890e54ffdc37f92df9037c940fe4d4f914755b70cc644b97e9678a83"},
 }
 
-func temporaryXray(ctx context.Context) (path string, cleanup func(), failure error) {
+func temporaryXray(ctx context.Context, output io.Writer) (path string, cleanup func() error, failure error) {
 	asset, ok := xrayAssets[runtime.GOOS+"/"+runtime.GOARCH]
 	if !ok {
 		return "", nil, errors.New("для этой системы нет временной сборки Xray")
@@ -36,16 +37,17 @@ func temporaryXray(ctx context.Context) (path string, cleanup func(), failure er
 	if err != nil {
 		return "", nil, errors.New("не удалось создать временный каталог Xray")
 	}
-	remove := func() { _ = os.RemoveAll(dir) }
+	remove := func() error { return os.RemoveAll(dir) }
 	defer func() {
 		if failure != nil {
-			remove()
+			_ = remove()
 		}
 	}()
 	archive := filepath.Join(dir, "xray.zip")
-	if err := downloadXray(ctx, asset, archive); err != nil {
+	if err := downloadXray(ctx, asset, archive, output); err != nil {
 		return "", nil, err
 	}
+	fmt.Fprintln(output, "Архив скачан, SHA-256 совпала. Распаковываю Xray для проверки.")
 	name := "xray"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
@@ -57,8 +59,8 @@ func temporaryXray(ctx context.Context) (path string, cleanup func(), failure er
 	return path, remove, nil
 }
 
-func downloadXray(ctx context.Context, asset xrayAsset, path string) error {
-	client := &http.Client{Timeout: 2 * time.Minute, CheckRedirect: func(req *http.Request, previous []*http.Request) error {
+func downloadXray(ctx context.Context, asset xrayAsset, path string, output io.Writer) error {
+	client := &http.Client{Timeout: 90 * time.Second, CheckRedirect: func(req *http.Request, previous []*http.Request) error {
 		if req.URL.Scheme != "https" || len(previous) > 5 {
 			return errors.New("небезопасное перенаправление")
 		}
@@ -82,12 +84,15 @@ func downloadXray(ctx context.Context, asset xrayAsset, path string) error {
 	if response.StatusCode != http.StatusOK || response.ContentLength > maxXrayArchive {
 		return errors.New("GitHub не отдал ожидаемый архив Xray")
 	}
+	fmt.Fprintln(output, "GitHub ответил. Загружаю архив Xray…")
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return errors.New("не удалось сохранить временный архив Xray")
 	}
 	digest := sha256.New()
-	n, copyErr := io.Copy(io.MultiWriter(file, digest), io.LimitReader(response.Body, maxXrayArchive+1))
+	const reportEvery = 8 << 20
+	progress := &archiveProgress{Reader: io.LimitReader(response.Body, maxXrayArchive+1), output: output, next: reportEvery, step: reportEvery}
+	n, copyErr := io.Copy(io.MultiWriter(file, digest), progress)
 	closeErr := file.Close()
 	if copyErr != nil || closeErr != nil || n <= 0 || n > maxXrayArchive {
 		return errors.New("временный архив Xray не удалось загрузить целиком")
@@ -96,6 +101,22 @@ func downloadXray(ctx context.Context, asset xrayAsset, path string) error {
 		return errors.New("SHA-256 архива Xray не совпал, запуск отменён")
 	}
 	return nil
+}
+
+type archiveProgress struct {
+	io.Reader
+	output            io.Writer
+	total, next, step int64
+}
+
+func (progress *archiveProgress) Read(data []byte) (int, error) {
+	n, err := progress.Reader.Read(data)
+	progress.total += int64(n)
+	if progress.total >= progress.next {
+		fmt.Fprintf(progress.output, "Загружено %d МиБ.\n", progress.total>>20)
+		progress.next += progress.step
+	}
+	return n, err
 }
 
 func extractXray(archive, path, name string) error {

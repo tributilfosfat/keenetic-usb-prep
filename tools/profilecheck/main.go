@@ -9,17 +9,25 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 )
 
 const usage = `Usage: profilecheck [--syntax-only] [--xray PATH] [--curl PATH]
 
-Ссылка VLESS или HTTPS-подписка передаётся скрытым вводом через stdin.
+Ссылка VLESS или HTTPS-подписка передаётся через стандартный ввод.
 Проверяется до пяти уникальных профилей TCP/RAW. По умолчанию выполняется
 HTTPS-проверка через Xray. Если его нет, используется временная сборка.
 --syntax-only проверяет формат и не подключается к VLESS-серверу.
 `
+
+const (
+	checkPassed    = 0
+	checkUnproven  = 1
+	checkBadInput  = 2
+	checkCancelled = 130
+)
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -37,14 +45,17 @@ func run(ctx context.Context, args []string, input io.Reader, output, errorOutpu
 		fmt.Fprint(output, usage)
 		return 0
 	} else if err != nil || flags.NArg() != 0 {
-		fmt.Fprintln(errorOutput, "Передавайте ссылку через скрытый ввод, доступные параметры показывает --help.")
-		return 2
+		fmt.Fprintln(errorOutput, "Ссылку нужно передать через стандартный ввод. Доступные параметры показывает --help.")
+		return checkBadInput
 	}
 
-	profiles, skipped, err := readProfiles(ctx, input)
+	profiles, skipped, err := readProfiles(ctx, input, output)
+	if ctx.Err() != nil {
+		return cancelled(output)
+	}
 	if err != nil {
 		fmt.Fprintf(errorOutput, "Результат: формат или тип ссылки не подошёл либо подписка недоступна. %s.\n", profileInputMessage(err))
-		return 1
+		return checkBadInput
 	}
 	fmt.Fprintf(output, "Формат принят. Поддерживаемых профилей для проверки: %d.\n", len(profiles))
 	if skipped != 0 {
@@ -52,64 +63,118 @@ func run(ctx context.Context, args []string, input io.Reader, output, errorOutpu
 	}
 	if *syntaxOnly && *xrayName == "" {
 		fmt.Fprintln(output, "Результат: ссылка пригодна по формату. Работоспособность соединения ещё не проверена.")
-		return 0
+		return checkPassed
 	}
 	xray, err := findExecutable(*xrayName, "xray", false)
 	if err != nil {
-		fmt.Fprintln(errorOutput, err)
-		return 1
+		return unproven(errorOutput, err)
 	}
 	curl := ""
+	xrayReady := false
 	if !*syntaxOnly {
 		curl, err = findExecutable(*curlName, "curl", true)
 		if err != nil {
-			fmt.Fprintln(errorOutput, err)
-			return 1
+			return unproven(errorOutput, err)
+		}
+		if xray != "" && *xrayName == "" {
+			version, versionErr := installedXrayVersion(ctx, xray)
+			if versionErr != nil || "v"+version != xrayRelease {
+				fmt.Fprintf(output, "Найдена другая или недоступная сборка Xray. Для проверки использую временную %s.\n", xrayRelease)
+				xray = ""
+			} else {
+				xrayReady = true
+				fmt.Fprintf(output, "Для проверки использую уже установленный Xray %s.\n", version)
+			}
+		}
+		if ctx.Err() != nil {
+			return cancelled(output)
 		}
 		if xray == "" {
-			fmt.Fprintln(output, "Скачиваем временный Xray для этой проверки. Он будет удалён после завершения.")
-			var cleanup func()
-			xray, cleanup, err = temporaryXray(ctx)
+			fmt.Fprintln(output, "Скачиваю временный Xray с GitHub (до 90 секунд).")
+			var cleanup func() error
+			xray, cleanup, err = temporaryXray(ctx, output)
 			if err != nil {
-				fmt.Fprintf(errorOutput, "Подключение не проверено: %s.\n", err)
-				return 1
+				if ctx.Err() != nil {
+					return cancelled(output)
+				}
+				return unproven(errorOutput, err)
 			}
-			defer cleanup()
+			defer func() {
+				if err := cleanup(); err == nil {
+					fmt.Fprintln(output, "Временный Xray удалён.")
+				} else {
+					fmt.Fprintf(errorOutput, "Не удалось удалить временный каталог Xray %s.\n", filepath.Dir(xray))
+				}
+			}()
+		}
+	}
+	if !xrayReady {
+		if _, err := installedXrayVersion(ctx, xray); err != nil {
+			if ctx.Err() != nil {
+				return cancelled(output)
+			}
+			return unproven(errorOutput, err)
 		}
 	}
 	passed := 0
+	noHTTPS := 0
 	for index, p := range profiles {
 		if ctx.Err() != nil {
-			fmt.Fprintln(errorOutput, "Проверка прервана.")
-			return 1
+			return cancelled(output)
 		}
-		fmt.Fprintf(output, "Профиль %d: ", index+1)
+		fmt.Fprintf(output, "\nПрофиль %d из %d. Проверяю конфигурацию Xray…\n", index+1, len(profiles))
 		if err := testConfig(ctx, xray, p); err != nil {
-			fmt.Fprintln(output, "формат принят, но Xray не принял конфигурацию этого профиля.")
+			if ctx.Err() != nil {
+				return cancelled(output)
+			}
+			fmt.Fprintln(output, err)
 			continue
 		}
 		if *syntaxOnly {
-			fmt.Fprintln(output, "настройки приняты Xray. Подключение не проверялось.")
-		} else if err := probeProfile(ctx, xray, curl, p); err != nil {
-			fmt.Fprintln(output, "настройки приняты Xray, но HTTPS через туннель из этой сети не прошёл.")
-			continue
+			fmt.Fprintln(output, "Xray принял настройки.")
 		} else {
-			fmt.Fprintln(output, "работает. HTTPS-запрос через VLESS прошёл.")
+			fmt.Fprintln(output, "Xray принял настройки. Проверяю HTTPS через VLESS (до 20 секунд)…")
+			if err := probeProfile(ctx, xray, curl, p); err != nil {
+				if ctx.Err() != nil {
+					return cancelled(output)
+				}
+				fmt.Fprintln(output, err)
+				if errors.Is(err, errHTTPSProbe) {
+					noHTTPS++
+				}
+				continue
+			}
+			fmt.Fprintln(output, "Работает. HTTPS-запрос через VLESS прошёл.")
 		}
 		passed++
 	}
 	if ctx.Err() != nil {
-		fmt.Fprintln(errorOutput, "Проверка прервана.")
-		return 1
+		return cancelled(output)
 	}
-	if passed == 0 {
-		fmt.Fprintln(output, "Результат: ни один профиль не прошёл выбранную проверку.")
-		return 1
-	}
-	if !*syntaxOnly {
+	switch {
+	case *syntaxOnly:
+		fmt.Fprintf(output, "Результат: Xray принял настройки %d из %d профилей. Соединение не проверялось.\n", passed, len(profiles))
+	case passed != 0:
 		fmt.Fprintf(output, "Результат: подключение работает у %d из %d проверенных профилей.\n", passed, len(profiles))
+	case noHTTPS != 0:
+		fmt.Fprintf(output, "Результат: подключение не подтверждено. На тестовый HTTPS-запрос не ответили %d из %d профилей.\n", noHTTPS, len(profiles))
+	default:
+		fmt.Fprintln(output, "Результат: проверка не дошла до успешного HTTPS-запроса. Причина указана для каждого профиля выше.")
 	}
-	return 0
+	if passed != 0 {
+		return checkPassed
+	}
+	return checkUnproven
+}
+
+func cancelled(output io.Writer) int {
+	fmt.Fprintln(output, "Результат: проверка прервана. Соединение не подтверждено.")
+	return checkCancelled
+}
+
+func unproven(output io.Writer, err error) int {
+	fmt.Fprintf(output, "Результат: подключение не проверено. %s.\n", err)
+	return checkUnproven
 }
 
 func findExecutable(explicit, fallback string, required bool) (string, error) {
@@ -124,10 +189,10 @@ func findExecutable(explicit, fallback string, required bool) (string, error) {
 	return path, nil
 }
 
-func readProfiles(ctx context.Context, input io.Reader) ([]profile, int, error) {
+func readProfiles(ctx context.Context, input io.Reader, output io.Writer) ([]profile, int, error) {
 	if file, ok := input.(*os.File); ok {
 		if info, err := file.Stat(); err == nil && (info.Mode()&os.ModeCharDevice) != 0 {
-			return nil, 0, errors.New("use a hidden-input prompt and pipe the value into stdin")
+			return nil, 0, errors.New("enter the link in the menu or pipe it into stdin")
 		}
 	}
 	body, err := io.ReadAll(io.LimitReader(input, maxKeyBytes+1))
@@ -142,6 +207,7 @@ func readProfiles(ctx context.Context, input io.Reader) ([]profile, int, error) 
 		return nil, 0, errors.New("provide one VLESS URI or one HTTPS subscription URL")
 	}
 	if strings.HasPrefix(strings.ToLower(value), "https://") {
+		fmt.Fprintln(output, "Загружаю подписку по HTTPS (до 15 секунд)…")
 		subscription, err := fetchSubscription(ctx, value)
 		if err != nil {
 			return nil, 0, err
